@@ -844,6 +844,47 @@ static id CLCircularRegionFromLua(lua_State *L, int idx) {
     return theRegion ;
 }
 
+// Builds an address dictionary from a CLPlacemark's individual fields, safely
+// skipping any properties that are nil. This replaces the deprecated
+// [CLPlacemark addressDictionary] property while preserving the same key names
+// that existing Lua scripts rely on.
+static NSDictionary *buildAddressDictionaryFromPlacemark(CLPlacemark *placemark) {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+
+    if (placemark.name)                    dict[@"Name"]                  = placemark.name;
+    if (placemark.locality)                dict[@"City"]                  = placemark.locality;
+    if (placemark.country)                 dict[@"Country"]               = placemark.country;
+    if (placemark.ISOcountryCode)          dict[@"CountryCode"]           = placemark.ISOcountryCode;
+    if (placemark.administrativeArea)      dict[@"State"]                 = placemark.administrativeArea;
+    if (placemark.subAdministrativeArea)   dict[@"SubAdministrativeArea"] = placemark.subAdministrativeArea;
+    if (placemark.subLocality)             dict[@"SubLocality"]           = placemark.subLocality;
+    if (placemark.subThoroughfare)         dict[@"SubThoroughfare"]       = placemark.subThoroughfare;
+    if (placemark.thoroughfare)            dict[@"Thoroughfare"]          = placemark.thoroughfare;
+    if (placemark.postalCode)              dict[@"ZIP"]                   = placemark.postalCode;
+
+    // Street: combine subThoroughfare (street number) + thoroughfare (street name)
+    // Only include the parts that are non-nil to avoid "(null)" appearing in output.
+    NSString *street = nil;
+    if (placemark.subThoroughfare && placemark.thoroughfare) {
+        street = [NSString stringWithFormat:@"%@ %@", placemark.subThoroughfare, placemark.thoroughfare];
+    } else if (placemark.thoroughfare) {
+        street = placemark.thoroughfare;
+    } else if (placemark.subThoroughfare) {
+        street = placemark.subThoroughfare;
+    }
+    if (street) dict[@"Street"] = street;
+
+    // FormattedAddressLines: array of non-nil address components
+    NSMutableArray *lines = [NSMutableArray array];
+    if (placemark.name)               [lines addObject:placemark.name];
+    if (placemark.locality)           [lines addObject:placemark.locality];
+    if (placemark.postalCode)         [lines addObject:placemark.postalCode];
+    if (placemark.administrativeArea) [lines addObject:placemark.administrativeArea];
+    if (lines.count > 0) dict[@"FormattedAddressLines"] = lines;
+
+    return dict;
+}
+
 static int pushCLPlacemark(lua_State *L, id obj) {
     LuaSkin *skin = [LuaSkin sharedWithState:L] ;
     CLPlacemark *thePlace = obj ;
@@ -851,28 +892,9 @@ static int pushCLPlacemark(lua_State *L, id obj) {
       [skin pushNSObject:[thePlace location]] ;                 lua_setfield(L, -2, "location") ;
       [skin pushNSObject:[thePlace name]] ;                     lua_setfield(L, -2, "name") ;
 
-    // FIXME: This is more future-proof than pushing [thePlace addressDictionary], but it also crashes if the values are nil, so it needs to be much more careful before we switch back to this new code.
-//      // Generate addressDictionary which used to exist as a property on CLPlacemark, but is now deprecated
-//      NSDictionary *addressDictionary = @{
-//          @"City": thePlace.locality,
-//          @"Country": thePlace.country,
-//          @"CountryCode": thePlace.ISOcountryCode,
-//          @"FormattedAddressLines": @[ thePlace.name, thePlace.locality, thePlace.postalCode, thePlace.administrativeArea],
-//          @"Name": thePlace.name,
-//          @"State": thePlace.administrativeArea,
-//          @"Street": [NSString stringWithFormat:@"%@ %@", thePlace.subThoroughfare, thePlace.thoroughfare],
-//          @"SubAdministrativeArea": thePlace.subAdministrativeArea,
-//          @"SubLocality": thePlace.subLocality,
-//          @"SubThoroughfare": thePlace.subThoroughfare,
-//          @"Thoroughfare": thePlace.thoroughfare,
-//          @"ZIP": thePlace.postalCode
-//      };
-//
-//      [skin pushNSObject:addressDictionary] ;                   lua_setfield(L, -2, "addressDictionary") ;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      [skin pushNSObject:[thePlace addressDictionary]]; lua_setfield(L, -2, "addressDictionary");
-#pragma clang diagnostic pop
+    // Build the address dictionary from individual CLPlacemark fields, safely
+    // handling nil values. This replaces the deprecated [CLPlacemark addressDictionary].
+      [skin pushNSObject:buildAddressDictionaryFromPlacemark(thePlace)] ; lua_setfield(L, -2, "addressDictionary") ;
 
       [skin pushNSObject:[thePlace ISOcountryCode]] ;           lua_setfield(L, -2, "countryCode") ;
       [skin pushNSObject:[thePlace country]] ;                  lua_setfield(L, -2, "country") ;
