@@ -52,6 +52,49 @@ NSInteger docSortFunction(NSString *a, NSString *b, __unused void *context) {
     return [a caseInsensitiveCompare:b] ;
 }
 
+// Returns YES when a documentation value carries no usable content and may therefore
+// be safely supplemented by a value coming from another source file.
+static BOOL isEmptyDocValue(id value) {
+    if (!value || value == [NSNull null]) return YES ;
+    if ([value isKindOfClass:[NSString class]])     return ((NSString *)value).length == 0 ;
+    if ([value isKindOfClass:[NSArray class]])      return ((NSArray *)value).count  == 0 ;
+    if ([value isKindOfClass:[NSDictionary class]]) return ((NSDictionary *)value).count == 0 ;
+    return NO ;
+}
+
+// Merges the documentation dictionary `incoming` into the already-registered, mutable
+// dictionary `existing` without ever discarding content that is already present:
+//   * a key that is missing or empty in `existing` is filled in from `incoming`;
+//   * array values are unioned, so items/notes/parameters defined across several source
+//     files accumulate instead of replacing one another;
+//   * equal scalar values are left untouched;
+//   * scalar values that genuinely differ keep their first-registered value (rather than
+//     being silently overwritten) and the key is returned so the caller can warn about it.
+// Returns the list of keys whose existing, non-empty value disagreed with `incoming`.
+static NSArray<NSString *> *mergeDocumentationEntry(NSMutableDictionary *existing, NSDictionary *incoming) {
+    NSMutableArray<NSString *> *conflicts = [NSMutableArray array] ;
+    if (![existing isKindOfClass:[NSMutableDictionary class]] || ![incoming isKindOfClass:[NSDictionary class]]) {
+        return conflicts ;
+    }
+    [incoming enumerateKeysAndObjectsUsingBlock:^(NSString *key, id incomingValue, __unused BOOL *stop) {
+        id existingValue = existing[key] ;
+        if (isEmptyDocValue(existingValue)) {
+            if (!isEmptyDocValue(incomingValue)) existing[key] = incomingValue ; // fill a gap
+        } else if (isEmptyDocValue(incomingValue)) {
+            // the incoming source contributes nothing for this key; keep what we already have
+        } else if ([existingValue isKindOfClass:[NSArray class]] && [incomingValue isKindOfClass:[NSArray class]]) {
+            NSMutableArray *merged = [(NSArray *)existingValue mutableCopy] ;
+            for (id element in (NSArray *)incomingValue) {
+                if (![merged containsObject:element]) [merged addObject:element] ;
+            }
+            existing[key] = merged ;
+        } else if (![existingValue isEqual:incomingValue]) {
+            [conflicts addObject:key] ; // genuine disagreement: keep existing, let the caller report it
+        }
+    }] ;
+    return conflicts ;
+}
+
 static BOOL processRegisteredFile(lua_State *L, NSString *path) {
     LuaSkin *skin = [LuaSkin sharedWithState:L] ;
 
@@ -104,13 +147,21 @@ static BOOL processRegisteredFile(lua_State *L, NSString *path) {
                 }] ;
 
                 if (pos[@"__json__"]) {
-                    // FIXME: Duplicate Handling
-                    //    In theory additions or changes to the module could be defined elsewhere. Bad style, so log anyways, and we'll
-                    //    decide how to officially handle it if it becomes normal as opposed to an "in-development" shortcut. For now,
-                    //    assume since coredocs are loaded first, that this is an in-progress update that should overwrite the original.
-                    [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - duplicate module entry in %@ for %@ (%@)", USERDATA_TAG, path, entryName, entry[@"desc"]]] ;
+                    // The module has already been registered from another source. Rather than
+                    // silently overwriting it -- which would drop the description, documentation
+                    // or items gathered so far -- merge the new definition in: empty or missing
+                    // fields are supplemented and array fields accumulate. Genuinely conflicting
+                    // scalar fields keep their first-registered value and are reported loudly so
+                    // the clash is visible instead of one source quietly clobbering the other.
+                    NSArray<NSString *> *conflicts = mergeDocumentationEntry(pos[@"__json__"], entry) ;
+                    if (conflicts.count > 0) {
+                        [skin logWarn:[NSString stringWithFormat:@"%s.processRegisteredFile - conflicting module field(s) [%@] for %@ in %@; keeping the previously-registered value(s) and ignoring the conflicting one(s) from this file", USERDATA_TAG, [conflicts componentsJoinedByString:@", "], entryName, path]] ;
+                    } else {
+                        [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - merged supplemental module entry for %@ from %@", USERDATA_TAG, entryName, path]] ;
+                    }
+                } else {
+                    pos[@"__json__"] = [entry mutableCopy] ; // mutable so later sources can be merged in
                 }
-                pos[@"__json__"] = entry ;
                 pos[@"__type__"] = @"module" ; // this is more than a placeholder now
 
                 if (entry[@"items"]) {
@@ -125,14 +176,39 @@ static BOOL processRegisteredFile(lua_State *L, NSString *path) {
                             NSTextCheckingResult *match = [parser firstMatchInString:itemName options:0 range:NSMakeRange(0, itemName.length)] ;
                             if (match.range.location != NSNotFound) {
                                 NSString *part = [itemName substringWithRange:match.range] ;
-                                if (pos[part]) {
-                                    // FIXME: Duplicate Handling
-                                    //     See above for current behavior and reasoning
-                                    [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - duplicate item in %@: %@ (%@) for %@", USERDATA_TAG, path, itemName, entry[@"def"], entryName]] ;
+                                NSMutableDictionary *existingNode = pos[part] ;
+                                if (existingNode) {
+                                    if ([(NSString *)existingNode[@"__type__"] isEqualToString:@"entry"]) {
+                                        // A genuine duplicate item: merge its documentation in
+                                        // instead of replacing it outright, so fields supplied by
+                                        // one source aren't wiped out by another that omits them.
+                                        NSMutableDictionary *existingJSON = existingNode[@"__json__"] ;
+                                        if ([existingJSON isKindOfClass:[NSMutableDictionary class]]) {
+                                            NSArray<NSString *> *conflicts = mergeDocumentationEntry(existingJSON, itemEntry) ;
+                                            if (conflicts.count > 0) {
+                                                [skin logWarn:[NSString stringWithFormat:@"%s.processRegisteredFile - conflicting field(s) [%@] for item %@ (in %@) from %@; keeping the previously-registered value(s)", USERDATA_TAG, [conflicts componentsJoinedByString:@", "], itemName, entryName, path]] ;
+                                            } else {
+                                                [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - merged supplemental item %@ for %@ from %@", USERDATA_TAG, itemName, entryName, path]] ;
+                                            }
+                                        } else {
+                                            existingNode[@"__json__"] = [itemEntry mutableCopy] ;
+                                        }
+                                    } else {
+                                        // The name is already used by a (sub)module or a structural
+                                        // placeholder. Replacing it with an item would orphan that
+                                        // entire subtree, so keep the structural node intact and only
+                                        // lend it documentation if it had none. This collision is
+                                        // unusual, so warn about it clearly rather than acting silently.
+                                        [skin logWarn:[NSString stringWithFormat:@"%s.processRegisteredFile - item %@ for %@ (in %@) collides with an existing module/submodule of the same name; keeping the module and not replacing it with the item", USERDATA_TAG, itemName, entryName, path]] ;
+                                        if (![(NSObject *)existingNode[@"__json__"] isKindOfClass:[NSMutableDictionary class]]) {
+                                            existingNode[@"__json__"] = [itemEntry mutableCopy] ;
+                                        }
+                                    }
+                                } else {
+                                    NSMutableDictionary *itemDict = [@{ @"__type__" : @"entry" } mutableCopy] ;
+                                    itemDict[@"__json__"] = [itemEntry mutableCopy] ; // mutable so duplicates can be merged in
+                                    pos[part] = itemDict ;
                                 }
-                                NSMutableDictionary *itemDict = [@{ @"__type__" : @"entry" } mutableCopy] ;
-                                itemDict[@"__json__"] = itemEntry ;
-                                pos[part] = itemDict ;
                             } else {
                                 [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - malformed entry in %@ -- item name (%@) invalid for %@ at index %lu; skipping", USERDATA_TAG, path, itemName, entryName, idx2 + 1]] ;
                             }
