@@ -99,6 +99,7 @@
 - (void)clearChoicesAndUpdate;
 - (NSArray *)getChoices;
 - (NSArray *)getChoicesWithOptions:(BOOL)includeFiltered;
+- (void)selectChoice:(NSInteger)row;
 
 // UI customisation methods
 - (void)setBgLightDark:(NSNotification *)notification;

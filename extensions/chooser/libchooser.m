@@ -746,10 +746,13 @@ static int chooserSelectedRow(lua_State *L) {
         lua_pushinteger(L, (lua_Integer)selectedRow + 1);
     } else {
         NSInteger maxRow = chooser.choicesTableView.numberOfRows - 1;
+        if (maxRow < 0) {
+            lua_pushvalue(L, 1);
+            return 1;
+        }
         NSInteger newRow = lua_tointeger(L, 2) - 1 ;
         newRow = (newRow < 0) ? 0 : ((newRow > maxRow) ? maxRow : newRow) ;
-        [chooser.choicesTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:newRow] byExtendingSelection:NO] ;
-        [chooser.choicesTableView scrollRowToVisible:newRow];
+        [chooser selectChoice:newRow];
         lua_pushvalue(L, 1) ;
     }
     return 1;

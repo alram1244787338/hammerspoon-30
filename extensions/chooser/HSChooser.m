@@ -461,6 +461,9 @@
         [skin protectedCallAndError:@"hs.chooser:queryChangedCallback" nargs:1 nresults:0];
         _lua_stackguard_exit(skin.L);
     } else {
+        // Capture selection before filter so we can restore or clamp it
+        NSInteger previousSelectedRow = self.choicesTableView.selectedRow;
+
         // We do not have a query callback set, so we are doing the filtering
         if (queryString.length > 0) {
             NSMutableArray *filteredChoices = [[NSMutableArray alloc] init];
@@ -485,20 +488,93 @@
         } else {
             self.filteredChoices = nil;
         }
-        [self.choicesTableView reloadData];
+
+        NSInteger newRowCount = [[self getChoices] count];
+
+        if (newRowCount == 0) {
+            // No results: clear selection, just reload
+            [self.choicesTableView reloadData];
+        } else {
+            // Determine how to restore selection after reload
+            NSInteger restoredRow = -1;
+            if (previousSelectedRow >= 0 && previousSelectedRow < newRowCount) {
+                // Previous selection is still valid
+                restoredRow = previousSelectedRow;
+            } else if (previousSelectedRow >= newRowCount) {
+                // Selection was valid but is now out of range (results shrunk): clamp to last row
+                restoredRow = newRowCount - 1;
+            }
+            // else: previousSelectedRow < 0 means no prior selection (e.g. initial show) — leave nothing selected
+
+            [self.choicesTableView reloadData];
+            if (restoredRow >= 0) {
+                [self selectChoice:restoredRow];
+            }
+        }
     }
+}
+
+- (void)scrollRowToVisibleIfNeeded:(NSInteger)row {
+    NSScrollView *scrollView = [self.choicesTableView enclosingScrollView];
+    if (!scrollView) return;
+
+    NSClipView *clipView = scrollView.contentView;
+    NSRect clipBounds = clipView.bounds;
+    NSRect rowRect = [self.choicesTableView rectOfRow:row];
+
+    if (NSIsEmptyRect(rowRect)) return;
+
+    // Convert row rect to the clip view's coordinate space via the table's superview chain
+    NSRect rowInClip = [self.choicesTableView convertRect:rowRect toView:clipView];
+
+    CGFloat clipMinY = NSMinY(clipBounds);
+    CGFloat clipMaxY = NSMaxY(clipBounds);
+    CGFloat rowMinY = NSMinY(rowInClip);
+    CGFloat rowMaxY = NSMaxY(rowInClip);
+    CGFloat rowHeight = NSHeight(rowRect);
+
+    // If the row is fully visible, do nothing
+    if (rowMinY >= clipMinY && rowMaxY <= clipMaxY) {
+        return;
+    }
+
+    CGFloat deltaY = 0.0;
+
+    if (rowHeight >= NSHeight(clipBounds)) {
+        // Row is taller than the visible area: align its top with the clip top
+        deltaY = clipMinY - rowMinY;
+    } else if (rowMinY < clipMinY) {
+        // Row is above the visible area: scroll up just enough to show it
+        deltaY = clipMinY - rowMinY;
+    } else if (rowMaxY > clipMaxY) {
+        // Row is below the visible area: scroll down just enough to show it
+        deltaY = clipMaxY - rowMaxY;
+    } else {
+        return;
+    }
+
+    NSPoint newOrigin = clipBounds.origin;
+    newOrigin.y += deltaY;
+
+    // Clamp to valid scroll range
+    NSRect docRect = [[scrollView documentView] frame];
+    CGFloat maxOriginY = NSHeight(docRect) - NSHeight(clipBounds);
+    if (maxOriginY < 0) maxOriginY = 0;
+    newOrigin.y = MAX(0, MIN(newOrigin.y, maxOriginY));
+
+    [clipView scrollToPoint:newOrigin];
+    [scrollView reflectScrolledClipView:clipView];
 }
 
 - (void)selectChoice:(NSInteger)row {
     NSUInteger numRows = [[self getChoices] count];
-    if (row < 0 || row > (numRows - 1)) {
+    if (numRows == 0) return;
+    if (row < 0 || row > (NSInteger)(numRows - 1)) {
         [LuaSkin logError:[NSString stringWithFormat:@"ERROR: unable to select row %li of %li", (long)row, (long)numRows]];
         return;
     }
     [self.choicesTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
-
-    // FIXME: This scrolling is awfully jumpy
-    [self.choicesTableView scrollRowToVisible:row];
+    [self scrollRowToVisibleIfNeeded:row];
 }
 
 - (void)selectNextChoice {
@@ -519,24 +595,29 @@
 
 - (void)selectNextPage {
     NSInteger currentRow = [self.choicesTableView selectedRow];
-	NSInteger count = [[self getChoices] count];
-    if (currentRow == count-1) {
+    NSInteger count = [[self getChoices] count];
+    if (count == 0) return;
+    NSInteger pageSize = self.numRows;
+    if (currentRow == count - 1) {
         [self selectChoice:0];
-    } else if (currentRow >= count-10) {
-        [self selectChoice:count-1];
+    } else if (currentRow >= count - pageSize) {
+        [self selectChoice:count - 1];
     } else {
-        [self selectChoice:currentRow+10];
+        [self selectChoice:currentRow + pageSize];
     }
 }
 
 - (void)selectPreviousPage {
     NSInteger currentRow = [self.choicesTableView selectedRow];
+    NSInteger count = [[self getChoices] count];
+    if (count == 0) return;
+    NSInteger pageSize = self.numRows;
     if (currentRow == 0) {
-        [self selectChoice:[[self getChoices] count]-1];
-    } else if (currentRow < 10) {
+        [self selectChoice:count - 1];
+    } else if (currentRow < pageSize) {
         [self selectChoice:0];
     } else {
-        [self selectChoice:currentRow-10];
+        [self selectChoice:currentRow - pageSize];
     }
 }
 
@@ -544,7 +625,21 @@
 
 - (void)updateChoices {
     if (self.window.visible) {
+        NSInteger previousSelectedRow = self.choicesTableView.selectedRow;
         [self.choicesTableView reloadData];
+
+        NSInteger newRowCount = [[self getChoices] count];
+        if (newRowCount > 0) {
+            NSInteger restoredRow = -1;
+            if (previousSelectedRow >= 0 && previousSelectedRow < newRowCount) {
+                restoredRow = previousSelectedRow;
+            } else if (previousSelectedRow >= newRowCount) {
+                restoredRow = newRowCount - 1;
+            }
+            if (restoredRow >= 0) {
+                [self selectChoice:restoredRow];
+            }
+        }
     } else {
         self.reloadWhenVisible = YES;
     }

@@ -46,7 +46,7 @@
 
     if (row != -1) {
         [self selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
-        [self scrollRowToVisible:row];
+        // No scroll needed: the mouse is over a row that is already visible.
     }
 }
 
