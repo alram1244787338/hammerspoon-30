@@ -745,11 +745,11 @@ static int chooserSelectedRow(lua_State *L) {
         NSInteger selectedRow = chooser.choicesTableView.selectedRow;
         lua_pushinteger(L, (lua_Integer)selectedRow + 1);
     } else {
-        NSInteger maxRow = chooser.choicesTableView.numberOfRows - 1;
         NSInteger newRow = lua_tointeger(L, 2) - 1 ;
-        newRow = (newRow < 0) ? 0 : ((newRow > maxRow) ? maxRow : newRow) ;
-        [chooser.choicesTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:newRow] byExtendingSelection:NO] ;
-        [chooser.choicesTableView scrollRowToVisible:newRow];
+        // Route through the chooser's selection funnel so the row is clamped into
+        // range and revealed with the same minimal, non-jumpy scroll used by
+        // keyboard navigation.
+        [chooser selectAndScrollToRow:newRow];
         lua_pushvalue(L, 1) ;
     }
     return 1;

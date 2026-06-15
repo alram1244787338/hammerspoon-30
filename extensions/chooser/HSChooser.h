@@ -100,6 +100,9 @@
 - (NSArray *)getChoices;
 - (NSArray *)getChoicesWithOptions:(BOOL)includeFiltered;
 
+// Selection related methods
+- (void)selectAndScrollToRow:(NSInteger)row;
+
 // UI customisation methods
 - (void)setBgLightDark:(NSNotification *)notification;
 - (BOOL)isBgLightDark;

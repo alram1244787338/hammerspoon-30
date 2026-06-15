@@ -486,58 +486,149 @@
             self.filteredChoices = nil;
         }
         [self.choicesTableView reloadData];
+
+        // The result set just changed, so pull the viewport back to the top.
+        // Otherwise a stale scroll position from the previous (larger) result set
+        // can leave the new top results off-screen, which makes the very next
+        // keyboard selection appear to jump a long way.
+        NSClipView *clipView = self.choicesTableView.enclosingScrollView.contentView;
+        if (clipView) {
+            [clipView scrollToPoint:NSZeroPoint];
+            [self.choicesTableView.enclosingScrollView reflectScrolledClipView:clipView];
+        }
     }
 }
 
-- (void)selectChoice:(NSInteger)row {
-    NSUInteger numRows = [[self getChoices] count];
-    if (row < 0 || row > (numRows - 1)) {
-        [LuaSkin logError:[NSString stringWithFormat:@"ERROR: unable to select row %li of %li", (long)row, (long)numRows]];
+- (NSInteger)pageJumpSize {
+    // Page navigation should move by exactly the number of rows that are visible,
+    // so a single PageUp/PageDown never overshoots more than one screenful. Using
+    // a hardcoded value here (the old code used 10) overshoots whenever the chooser
+    // is configured to show a different number of rows.
+    NSInteger jump = self.numRows;
+    return (jump < 1) ? 1 : jump;
+}
+
+// Make the minimum scroll required for `row` to be fully visible.
+//
+// Unlike -[NSTableView scrollRowToVisible:], this is an explicit no-op when the
+// row is already on screen, and it clamps the resulting origin to the document
+// bounds. That combination is what keeps large lists from feeling jumpy: the
+// viewport only ever moves when the selection would otherwise be hidden, and it
+// can never scroll past the first or last row into empty space.
+- (void)ensureRowVisible:(NSInteger)row {
+    HSChooserTableView *tableView = self.choicesTableView;
+    NSInteger numRows = tableView.numberOfRows;
+    if (row < 0 || row >= numRows) {
         return;
     }
-    [self.choicesTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
 
-    // FIXME: This scrolling is awfully jumpy
-    [self.choicesTableView scrollRowToVisible:row];
+    NSClipView *clipView = tableView.enclosingScrollView.contentView;
+    if (!clipView) {
+        // No enclosing scroll view (shouldn't happen with our NIB); fall back.
+        [tableView scrollRowToVisible:row];
+        return;
+    }
+
+    NSRect visibleRect = clipView.documentVisibleRect;
+    NSRect rowRect = [tableView rectOfRow:row];
+
+    // Already fully visible: leave the viewport exactly where it is. This is the
+    // key behaviour that stops every single selection change from re-positioning
+    // the whole list.
+    if (NSMinY(rowRect) >= NSMinY(visibleRect) && NSMaxY(rowRect) <= NSMaxY(visibleRect)) {
+        return;
+    }
+
+    NSPoint newOrigin = visibleRect.origin;
+    if (NSMinY(rowRect) < NSMinY(visibleRect)) {
+        // Row is above the viewport: align its top with the top edge.
+        newOrigin.y = NSMinY(rowRect);
+    } else {
+        // Row is below the viewport: align its bottom with the bottom edge.
+        newOrigin.y = NSMaxY(rowRect) - NSHeight(visibleRect);
+    }
+
+    // Clamp so we never scroll past the ends of the content (handles the last
+    // row and lists shorter than one screen without overshooting).
+    CGFloat maxOriginY = NSMaxY([tableView bounds]) - NSHeight(visibleRect);
+    if (maxOriginY < 0.0) {
+        maxOriginY = 0.0;
+    }
+    newOrigin.y = MAX(0.0, MIN(newOrigin.y, maxOriginY));
+
+    [clipView scrollToPoint:newOrigin];
+    [tableView.enclosingScrollView reflectScrolledClipView:clipView];
+}
+
+// Single funnel for every selection change. Clamps the requested row into range,
+// selects it, and ensures it is visible with the minimum possible scroll. All
+// keyboard navigation (arrows, paging, post-filter selection) and the Lua
+// :selectedRow() setter go through here so the behaviour stays consistent.
+- (void)selectAndScrollToRow:(NSInteger)row {
+    NSInteger numRows = [[self getChoices] count];
+
+    if (numRows <= 0) {
+        // Nothing to select (e.g. the current filter matched no choices).
+        [self.choicesTableView deselectAll:nil];
+        return;
+    }
+
+    row = MAX(0, MIN(row, numRows - 1));
+
+    [self.choicesTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    [self ensureRowVisible:row];
 }
 
 - (void)selectNextChoice {
-    NSInteger currentRow = [self.choicesTableView selectedRow];
-    if (currentRow == [[self getChoices] count] - 1) {
-        currentRow = -1;
+    NSInteger count = [[self getChoices] count];
+    if (count <= 0) {
+        return;
     }
-    [self selectChoice:currentRow+1];
+    NSInteger currentRow = [self.choicesTableView selectedRow];
+    // No selection (-1) starts at the top; the last row wraps back to the top.
+    NSInteger nextRow = (currentRow >= count - 1) ? 0 : currentRow + 1;
+    [self selectAndScrollToRow:nextRow];
 }
 
 - (void)selectPreviousChoice {
-    NSInteger currentRow = [self.choicesTableView selectedRow];
-    if (currentRow == 0) {
-        currentRow = [[self getChoices] count];
+    NSInteger count = [[self getChoices] count];
+    if (count <= 0) {
+        return;
     }
-    [self selectChoice:currentRow-1];
+    NSInteger currentRow = [self.choicesTableView selectedRow];
+    // No selection (-1) or the first row both wrap to the last row.
+    NSInteger previousRow = (currentRow <= 0) ? count - 1 : currentRow - 1;
+    [self selectAndScrollToRow:previousRow];
 }
 
 - (void)selectNextPage {
-    NSInteger currentRow = [self.choicesTableView selectedRow];
-	NSInteger count = [[self getChoices] count];
-    if (currentRow == count-1) {
-        [self selectChoice:0];
-    } else if (currentRow >= count-10) {
-        [self selectChoice:count-1];
-    } else {
-        [self selectChoice:currentRow+10];
+    NSInteger count = [[self getChoices] count];
+    if (count <= 0) {
+        return;
     }
+    NSInteger currentRow = [self.choicesTableView selectedRow];
+    NSInteger jump = [self pageJumpSize];
+    NSInteger nextRow;
+    if (currentRow >= count - 1) {
+        nextRow = 0;                          // Bottom wraps to the top.
+    } else if (currentRow < 0) {
+        nextRow = MIN(jump, count - 1);       // No selection: one page down from the top.
+    } else {
+        nextRow = MIN(currentRow + jump, count - 1);
+    }
+    [self selectAndScrollToRow:nextRow];
 }
 
 - (void)selectPreviousPage {
-    NSInteger currentRow = [self.choicesTableView selectedRow];
-    if (currentRow == 0) {
-        [self selectChoice:[[self getChoices] count]-1];
-    } else if (currentRow < 10) {
-        [self selectChoice:0];
-    } else {
-        [self selectChoice:currentRow-10];
+    NSInteger count = [[self getChoices] count];
+    if (count <= 0) {
+        return;
     }
+    NSInteger currentRow = [self.choicesTableView selectedRow];
+    NSInteger jump = [self pageJumpSize];
+    // Top (or no selection) wraps to the bottom; otherwise move up one page.
+    NSInteger previousRow = (currentRow <= 0) ? count - 1 : MAX(currentRow - jump, 0);
+    [self selectAndScrollToRow:previousRow];
 }
 
 #pragma mark - Choice management methods
