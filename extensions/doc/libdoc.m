@@ -52,6 +52,128 @@ NSInteger docSortFunction(NSString *a, NSString *b, __unused void *context) {
     return [a caseInsensitiveCompare:b] ;
 }
 
+// Helper: check if a parsed JSON value is "empty" (nil, NSNull, empty string, or empty array).
+// Used by mergeDocJSON to decide whether a field in the existing entry can be supplemented.
+static BOOL docValueIsEmpty(id value) {
+    if (!value) return YES ;
+    if ([value isKindOfClass:[NSNull class]]) return YES ;
+    if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] == 0) return YES ;
+    if ([value isKindOfClass:[NSArray class]] && [(NSArray *)value count] == 0) return YES ;
+    return NO ;
+}
+
+// Recursively merge newJSON fields into existingJSON.
+//
+// Strategy:
+//   - "name" is the identity key and is always preserved from the existing entry.
+//   - Empty / missing fields in the existing entry are filled from the new entry (supplement).
+//   - The "items" array (module-level) is deep-merged by item name: new items are appended,
+//     items that already exist are recursively merged.
+//   - All other arrays whose elements are strings (category lists like Function / Method /
+//     Constructor, submodules, and item-level lists like parameters / returns / notes) are
+//     merged as ordered sets — new elements are appended, duplicates are skipped.
+//   - For every other scalar field where both sides carry non-empty content and the values
+//     differ, a warning is logged and the *first-registered* (original) value is kept.
+static NSDictionary *mergeDocJSON(NSDictionary *existingJSON, NSDictionary *newJSON, NSString *contextDesc, NSString *path, LuaSkin *skin) {
+    NSMutableDictionary *merged = [[NSMutableDictionary alloc] initWithDictionary:existingJSON] ;
+
+    for (NSString *key in newJSON) {
+        if ([key isEqualToString:@"name"]) continue ; // identity — always keep original
+
+        id existingVal = merged[key] ;
+        id newVal      = newJSON[key] ;
+
+        if (docValueIsEmpty(existingVal)) {
+            // ---- supplement: fill a gap in the existing entry ----
+            merged[key] = newVal ;
+
+        } else if ([key isEqualToString:@"items"]
+                   && [existingVal isKindOfClass:[NSArray class]]
+                   && [newVal isKindOfClass:[NSArray class]]) {
+            // ---- deep-merge the items array by item name ----
+            NSMutableDictionary *itemsByName = [NSMutableDictionary dictionary] ;
+            NSMutableArray    *itemOrder    = [NSMutableArray array] ;
+
+            for (id item in (NSArray *)existingVal) {
+                if ([item isKindOfClass:[NSDictionary class]] && item[@"name"]
+                    && [item[@"name"] isKindOfClass:[NSString class]]) {
+                    NSString *itemName = item[@"name"] ;
+                    itemsByName[itemName] = item ;
+                    [itemOrder addObject:itemName] ;
+                } else {
+                    // keep non-dict / nameless entries as-is (defensive)
+                    [itemOrder addObject:item] ;
+                }
+            }
+
+            for (id item in (NSArray *)newVal) {
+                if ([item isKindOfClass:[NSDictionary class]] && item[@"name"]
+                    && [item[@"name"] isKindOfClass:[NSString class]]) {
+                    NSString *itemName = item[@"name"] ;
+                    if (itemsByName[itemName]) {
+                        // merge into the already-present item
+                        NSString *childCtx = [NSString stringWithFormat:@"item '%@' in %@", itemName, contextDesc] ;
+                        itemsByName[itemName] = mergeDocJSON(itemsByName[itemName], item, childCtx, path, skin) ;
+                    } else {
+                        // brand-new item — append
+                        itemsByName[itemName] = item ;
+                        [itemOrder addObject:itemName] ;
+                    }
+                }
+            }
+
+            NSMutableArray *mergedItems = [NSMutableArray array] ;
+            for (id entry in itemOrder) {
+                if ([entry isKindOfClass:[NSString class]]) {
+                    id val = itemsByName[(NSString *)entry] ;
+                    if (val) [mergedItems addObject:val] ;
+                } else {
+                    [mergedItems addObject:entry] ; // non-dict entries kept verbatim
+                }
+            }
+            merged[key] = mergedItems ;
+
+        } else if ([existingVal isKindOfClass:[NSArray class]]
+                   && [newVal isKindOfClass:[NSArray class]]) {
+            // ---- generic string-array merge (ordered union) ----
+            NSArray *existingArr = (NSArray *)existingVal ;
+            NSArray *newArr      = (NSArray *)newVal ;
+            BOOL allStrings = YES ;
+            for (id e in existingArr) {
+                if (![e isKindOfClass:[NSString class]]) { allStrings = NO ; break ; }
+            }
+            if (allStrings) {
+                for (id e in newArr) {
+                    if (![e isKindOfClass:[NSString class]]) { allStrings = NO ; break ; }
+                }
+            }
+            if (allStrings) {
+                NSMutableOrderedSet *unionSet = [NSMutableOrderedSet orderedSetWithArray:existingArr] ;
+                [unionSet addObjectsFromArray:newArr] ;
+                merged[key] = [unionSet array] ;
+            } else {
+                // non-string arrays with existing content — keep original, warn on difference
+                if (![existingVal isEqual:newVal]) {
+                    [skin logWarn:[NSString stringWithFormat:
+                        @"%s.processRegisteredFile - conflicting array field '%@' for %@ in %@; keeping original value",
+                        USERDATA_TAG, key, contextDesc, path]] ;
+                }
+            }
+
+        } else {
+            // ---- scalar conflict: both sides non-empty ----
+            if (![existingVal isEqual:newVal]) {
+                [skin logWarn:[NSString stringWithFormat:
+                    @"%s.processRegisteredFile - conflicting field '%@' for %@ in %@; keeping original value",
+                    USERDATA_TAG, key, contextDesc, path]] ;
+            }
+            // first-registered wins — merged already holds existingVal
+        }
+    }
+
+    return merged ;
+}
+
 static BOOL processRegisteredFile(lua_State *L, NSString *path) {
     LuaSkin *skin = [LuaSkin sharedWithState:L] ;
 
@@ -104,13 +226,16 @@ static BOOL processRegisteredFile(lua_State *L, NSString *path) {
                 }] ;
 
                 if (pos[@"__json__"]) {
-                    // FIXME: Duplicate Handling
-                    //    In theory additions or changes to the module could be defined elsewhere. Bad style, so log anyways, and we'll
-                    //    decide how to officially handle it if it becomes normal as opposed to an "in-development" shortcut. For now,
-                    //    assume since coredocs are loaded first, that this is an in-progress update that should overwrite the original.
-                    [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - duplicate module entry in %@ for %@ (%@)", USERDATA_TAG, path, entryName, entry[@"desc"]]] ;
+                    // Duplicate module — merge the new entry into the existing one instead of
+                    // silently overwriting. Fields that are missing in the original are filled in
+                    // (supplement); items are merged by name; category arrays take the union;
+                    // true scalar conflicts keep the first-registered value and log a warning.
+                    [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - merging duplicate module entry from %@ for %@ (%@)", USERDATA_TAG, path, entryName, entry[@"desc"]]] ;
+                    pos[@"__json__"] = mergeDocJSON(pos[@"__json__"], entry,
+                        [NSString stringWithFormat:@"module '%@'", entryName], path, skin) ;
+                } else {
+                    pos[@"__json__"] = entry ;
                 }
-                pos[@"__json__"] = entry ;
                 pos[@"__type__"] = @"module" ; // this is more than a placeholder now
 
                 if (entry[@"items"]) {
@@ -126,13 +251,22 @@ static BOOL processRegisteredFile(lua_State *L, NSString *path) {
                             if (match.range.location != NSNotFound) {
                                 NSString *part = [itemName substringWithRange:match.range] ;
                                 if (pos[part]) {
-                                    // FIXME: Duplicate Handling
-                                    //     See above for current behavior and reasoning
-                                    [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - duplicate item in %@: %@ (%@) for %@", USERDATA_TAG, path, itemName, entry[@"def"], entryName]] ;
+                                    // Duplicate item — merge into the existing tree node instead of
+                                    // silently overwriting. Missing fields are filled in, array fields
+                                    // are unioned, true scalar conflicts keep the original and warn.
+                                    NSMutableDictionary *existingNode = pos[part] ;
+                                    if (existingNode[@"__json__"] && [existingNode[@"__json__"] isKindOfClass:[NSDictionary class]]) {
+                                        [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - merging duplicate item from %@: %@ for %@", USERDATA_TAG, path, itemName, entryName]] ;
+                                        existingNode[@"__json__"] = mergeDocJSON(existingNode[@"__json__"], itemEntry,
+                                            [NSString stringWithFormat:@"item '%@' in module '%@'", itemName, entryName], path, skin) ;
+                                    } else {
+                                        existingNode[@"__json__"] = itemEntry ;
+                                    }
+                                } else {
+                                    NSMutableDictionary *itemDict = [@{ @"__type__" : @"entry" } mutableCopy] ;
+                                    itemDict[@"__json__"] = itemEntry ;
+                                    pos[part] = itemDict ;
                                 }
-                                NSMutableDictionary *itemDict = [@{ @"__type__" : @"entry" } mutableCopy] ;
-                                itemDict[@"__json__"] = itemEntry ;
-                                pos[part] = itemDict ;
                             } else {
                                 [skin logInfo:[NSString stringWithFormat:@"%s.processRegisteredFile - malformed entry in %@ -- item name (%@) invalid for %@ at index %lu; skipping", USERDATA_TAG, path, itemName, entryName, idx2 + 1]] ;
                             }
