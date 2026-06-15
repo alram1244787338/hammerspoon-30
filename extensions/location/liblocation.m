@@ -3,6 +3,7 @@
 @import CoreLocation ;
 
 #import "EDSunriseSet.h"
+#import "HSAddressDictionary.h"
 
 @class HSLocation ;
 
@@ -851,28 +852,23 @@ static int pushCLPlacemark(lua_State *L, id obj) {
       [skin pushNSObject:[thePlace location]] ;                 lua_setfield(L, -2, "location") ;
       [skin pushNSObject:[thePlace name]] ;                     lua_setfield(L, -2, "name") ;
 
-    // FIXME: This is more future-proof than pushing [thePlace addressDictionary], but it also crashes if the values are nil, so it needs to be much more careful before we switch back to this new code.
-//      // Generate addressDictionary which used to exist as a property on CLPlacemark, but is now deprecated
-//      NSDictionary *addressDictionary = @{
-//          @"City": thePlace.locality,
-//          @"Country": thePlace.country,
-//          @"CountryCode": thePlace.ISOcountryCode,
-//          @"FormattedAddressLines": @[ thePlace.name, thePlace.locality, thePlace.postalCode, thePlace.administrativeArea],
-//          @"Name": thePlace.name,
-//          @"State": thePlace.administrativeArea,
-//          @"Street": [NSString stringWithFormat:@"%@ %@", thePlace.subThoroughfare, thePlace.thoroughfare],
-//          @"SubAdministrativeArea": thePlace.subAdministrativeArea,
-//          @"SubLocality": thePlace.subLocality,
-//          @"SubThoroughfare": thePlace.subThoroughfare,
-//          @"Thoroughfare": thePlace.thoroughfare,
-//          @"ZIP": thePlace.postalCode
-//      };
-//
-//      [skin pushNSObject:addressDictionary] ;                   lua_setfield(L, -2, "addressDictionary") ;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      [skin pushNSObject:[thePlace addressDictionary]]; lua_setfield(L, -2, "addressDictionary");
-#pragma clang diagnostic pop
+      // Build the addressDictionary ourselves (see HSAddressDictionary.h) so we no longer depend on
+      // the deprecated -[CLPlacemark addressDictionary], and so a sparse placemark with nil fields
+      // (missing house number, unknown country, etc.) can never crash while converting to a Lua
+      // table. Only the components that are actually present are included.
+      NSDictionary *addressDictionary = HSAddressDictionaryFromPlacemarkComponents(
+          thePlace.name,
+          thePlace.subThoroughfare,
+          thePlace.thoroughfare,
+          thePlace.locality,
+          thePlace.subLocality,
+          thePlace.administrativeArea,
+          thePlace.subAdministrativeArea,
+          thePlace.country,
+          thePlace.ISOcountryCode,
+          thePlace.postalCode
+      ) ;
+      [skin pushNSObject:addressDictionary] ;                   lua_setfield(L, -2, "addressDictionary") ;
 
       [skin pushNSObject:[thePlace ISOcountryCode]] ;           lua_setfield(L, -2, "countryCode") ;
       [skin pushNSObject:[thePlace country]] ;                  lua_setfield(L, -2, "country") ;
